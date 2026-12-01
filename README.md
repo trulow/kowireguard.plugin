@@ -139,9 +139,9 @@ PersistentKeepalive = 25
 ## File layout
 
 ```
-/mnt/us/koreader/plugins/kowireguard.koplugin/   code — safe to replace
-/mnt/us/koreader/kowireguard/                    configs, settings, log
-/var/run/kowireguard/                            runtime — clears on reboot
+/mnt/us/koreader/plugins/kowireguard.koplugin/   code + bin/ — safe to replace
+/mnt/us/koreader/kowireguard/                    configs/, settings, log
+/var/run/kowireguard/                            journal, runtime logs — clears on reboot
 ```
 
 Your configs and settings live outside the plugin folder, so upgrading or
@@ -154,6 +154,19 @@ ip route get 1.1.1.1              # expect: dev wg0
 traceroute -n -m2 1.1.1.1         # first hop should be your tunnel gateway
 curl -sS https://ifconfig.me      # your VPN's exit address
 ```
+
+To confirm the endpoint exclusion specifically:
+
+```sh
+bin/wg show wg0 fwmark            # expect: 0x4b57
+ip rule show                      # expect a fwmark 0x4b57 lookup 100 entry
+ip route show table 100           # expect: default via <gateway> dev <dev>
+ip route get <YOUR_ENDPOINT_IP>   # expect: dev wg0
+```
+
+That last line is the point of the design — the endpoint's address routes
+through the tunnel for ordinary traffic while WireGuard's own packets bypass
+it. A healthy handshake alongside it means the mark is working.
 
 Use `curl`, not `wget` — BusyBox `wget` on Kindle has no working TLS and fails
 with or without the tunnel. KOReader uses LuaSocket and LuaSec in-process and
@@ -179,14 +192,31 @@ than an outage, and the status line reports it when detected.
 
 ## How it handles the awkward parts
 
-**Endpoint routing.** With `AllowedIPs = 0.0.0.0/0`, packets to the endpoint
-would themselves route into the tunnel and the handshake would loop forever —
-measured at roughly 20 MB/s of self-encrypted traffic. The plugin pins a host
-route to the endpoint via the pre-tunnel gateway and **verifies it with
-`ip route get` before bringing the interface up**, aborting if verification
-fails. It re-verifies after resume, and if the route can't be restored yet it
-takes the interface down to stop the loop rather than retrying while traffic
-burns.
+**Endpoint exclusion.** WireGuard's own encrypted packets must not enter the
+tunnel that produced them, or the interface re-encrypts its own output in a
+loop — measured on this device at roughly 20 MB/s.
+
+The plugin sets an fwmark on the WireGuard interface and adds an `ip rule`
+routing marked packets out the physical interface via a dedicated table:
+
+```sh
+wg set wg0 fwmark 0x4b57
+ip route add default via <gateway> dev <dev> table 100
+ip rule add fwmark 0x4b57 lookup 100
+```
+
+This is what `wg-quick` does with `Table = auto`, and it matters: the exclusion
+applies only to WireGuard's own traffic, not to an address. A host route for
+the endpoint IP — the obvious alternative — would exclude that address for
+*everything*, so any other service sharing your endpoint's public IP would
+leave the device unencrypted instead of going through the tunnel. With the
+fwmark, such a service stays reachable through the tunnel normally.
+
+The mark is verified before any tunnel route is installed and connect aborts if
+it did not apply. That gate is load-bearing: without a working mark, the
+split-default routes would start the loop with nothing to stop it. After resume
+the rule is re-verified, and if it can't be restored yet the interface is taken
+down to stop the loop rather than retrying while traffic burns.
 
 **Firewall.** Measured rather than assumed: `OUTPUT` policy is `ACCEPT`, so no
 OUTPUT rule is needed. `INPUT` policy is `DROP` with every accept rule pinned
@@ -259,6 +289,13 @@ cat /etc/resolv.conf > /mnt/us/kowg-baseline/dns.before
 | Connect fails | `tail -30 /mnt/us/koreader/kowireguard/kowireguard.log` |
 | Connected but no traffic | `iptables -S INPUT \| grep wg0` |
 | Large downloads stall | lower MTU — try 1400, then 1280 |
+
+## Design notes
+
+`HANDOFF.md` covers why the plugin is built the way it is: the verified device
+facts it depends on, the endpoint-exclusion decision and what was tried first,
+the bugs that only appeared on hardware, and the things that will bite anyone
+porting this.
 
 ## Credits
 
